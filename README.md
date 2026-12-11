@@ -1,8 +1,10 @@
 # middles
 
-A focused Rust registry proxy for npm (also serving pnpm, Yarn and Bun), pip/PyPI, Composer 2, RubyGems through Bundler, opt-in official Homebrew bottles, and opt-in APT repositories. It filters out releases younger than your policy allows, optionally requires a minimum monthly download count where evidence is available, and rechecks policy when serving package archives. A [Docker registry proxy](docs/plans/docker-registry-proxy.md) is planned.
+A focused Rust registry proxy for npm (also serving pnpm, Yarn and Bun), pip/PyPI, Composer 2, RubyGems through Bundler, opt-in official Homebrew bottles, opt-in APT repositories, and opt-in Terraform/OpenTofu providers. It filters out releases younger than your policy allows, optionally requires a minimum monthly download count where evidence is available, and rechecks policy when serving package archives. A [Docker registry proxy](docs/plans/docker-registry-proxy.md) is planned.
 
 Homebrew support is disabled by default and enforces policy on official stable bottle requests that reach middles. Source downloads and client caches can bypass it; see the [Homebrew guide](docs/homebrew/README.md) and [recorded compatibility checks](docs/homebrew/compatibility.md).
+
+Terraform support is disabled by default. It serves the provider network mirror protocol from provider registries, gates versions by durable local first observation, and can unpack verified archives into a directory with Terraform's plugin cache layout; see [Terraform providers](#terraform-providers).
 
 APT support is disabled by default. It passes signed repository indexes through unchanged and gates configured binary `.deb` downloads by durable local first observation of each checksum; see the [APT guide](docs/apt/README.md) and [client compatibility record](docs/apt/compatibility.md).
 
@@ -124,7 +126,7 @@ dependencies; the smoke checks do not contact public package registries.
 
 ### Configure clients automatically
 
-`middles configure` edits each supported client's user-level configuration so it resolves through the proxy. It reads `public_url` and the Homebrew and APT `enabled` flags from the same `--config` file the server uses; without one it targets `http://127.0.0.1:6280`. Run it with `--dry-run` first: it prints every planned edit, including the full contents of files it would create.
+`middles configure` edits each supported client's user-level configuration so it resolves through the proxy. It reads `public_url`, the `[tls]` listener and the Homebrew, APT and Terraform `enabled` flags from the same `--config` file the server uses; without one it targets `http://127.0.0.1:6280`. Run it with `--dry-run` first: it prints every planned edit, including the full contents of files it would create.
 
 ```sh
 middles configure --config middles.toml --dry-run
@@ -144,8 +146,9 @@ middles configure --only pnpm,yarn,bun
 | Bundler | `~/.bundle/config` (`BUNDLE_USER_CONFIG`) | mirror for `https://rubygems.org`, so Gemfiles and lockfiles keep the upstream source |
 | Homebrew | shell profile chosen from `$SHELL`, or `--profile` | `HOMEBREW_ARTIFACT_DOMAIN` and `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK=1` exports |
 | APT | `/etc/apt/sources.list.d/middles.sources` | one deb822 stanza per `[[apt.repos]]` |
+| Terraform, OpenTofu | `~/.terraformrc` (`TF_CLI_CONFIG_FILE`) | `provider_installation` with a `network_mirror` at the HTTPS listener |
 
-Existing files are edited in place: the first live assignment of each key is replaced, and comments, other keys and other sections stay as they are. A value that already matches leaves the file untouched, so a second run reports every client as unchanged. Shell profiles only ever receive appended lines: a Homebrew variable that the profile or the current environment already sets to the target value is left alone, and one set to a different value skips the Homebrew step with a message instead of being rewritten. Variables that would override an edited file, such as `NPM_CONFIG_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `YARN_REGISTRY`, `PIP_INDEX_URL` or `UV_DEFAULT_INDEX`, are reported. `--only`/`--skip` accept `pnpm` and `yarn1` as names for the npm step, since those clients read the same file; `yarn` means Yarn 2+. Existing `.yarnrc.yml` and `bunfig.toml` files are edited line by line, so comments and other keys stay. Homebrew and APT follow their `enabled` flags unless named in `--only`, and `--skip` excludes clients. APT sources are written only when that directory exists and is writable; otherwise the stanzas are printed together with numbered client steps (save the file, disable the direct entries, keep the signing keys, run `apt-get update`), which the [APT guide](docs/apt/README.md#client-setup) also lists. A `uv.toml` that already declares another default index is rewritten without its comments. The command does not touch project files, scoped registries (npm `@scope:registry`, Yarn `npmScopes`, Bun `[install.scopes]`), extra indexes, existing lockfiles or client caches, which remain outside the proxy as described under Deployment boundary. The Bundler mirror was checked with the inert local fixture on Bundler 1.17.2; the direct-source setup below remains the configuration verified on 2.4.22.
+Existing files are edited in place: the first live assignment of each key is replaced, and comments, other keys and other sections stay as they are. A value that already matches leaves the file untouched, so a second run reports every client as unchanged. Shell profiles only ever receive appended lines: a Homebrew variable that the profile or the current environment already sets to the target value is left alone, and one set to a different value skips the Homebrew step with a message instead of being rewritten. Variables that would override an edited file, such as `NPM_CONFIG_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `YARN_REGISTRY`, `PIP_INDEX_URL` or `UV_DEFAULT_INDEX`, are reported. `--only`/`--skip` accept `pnpm` and `yarn1` as names for the npm step, since those clients read the same file; `yarn` means Yarn 2+. Existing `.yarnrc.yml` and `bunfig.toml` files are edited line by line, so comments and other keys stay. Homebrew, APT and Terraform follow their `enabled` flags unless named in `--only`, and `--skip` excludes clients. Terraform (`--only terraform` or `tofu`) needs an HTTPS URL: a `--url`/`public_url` that is already `https://`, otherwise `[tls] public_url` when the listener is enabled; with neither it is skipped. An existing `provider_installation` block is updated only when it holds a single `network_mirror`, whose `url` is replaced in place; a block using other methods (`direct`, `filesystem_mirror`, `dev_overrides`) is left alone with a message, as is a file with heredocs or more than one such block. OpenTofu reads `~/.terraformrc` unless `~/.tofurc` exists, which is reported. APT sources are written only when that directory exists and is writable; otherwise the stanzas are printed together with numbered client steps (save the file, disable the direct entries, keep the signing keys, run `apt-get update`), which the [APT guide](docs/apt/README.md#client-setup) also lists. A `uv.toml` that already declares another default index is rewritten without its comments. The command does not touch project files, scoped registries (npm `@scope:registry`, Yarn `npmScopes`, Bun `[install.scopes]`), extra indexes, existing lockfiles or client caches, which remain outside the proxy as described under Deployment boundary. The Bundler mirror was checked with the inert local fixture on Bundler 1.17.2; the direct-source setup below remains the configuration verified on 2.4.22.
 
 ### npm
 
@@ -313,6 +316,107 @@ client configuration and egress for a stronger deployment guarantee. The
 [guide](docs/homebrew/README.md) covers platform qualification, warming, backup,
 diagnostics and opt-in smoke tests.
 
+### Terraform providers
+
+Enable the adapter, and allow the hosts that registries send archive downloads to:
+
+```toml
+[terraform]
+enabled = true
+min_monthly_downloads = 0
+install_hooks = "report"
+# Optional: unpack every verified download here in plugin cache layout.
+plugin_cache_dir = "/var/lib/middles/terraform-plugins"
+
+[upstream]
+# Keep the existing hosts and add, for example:
+artifact_hosts = ["releases.hashicorp.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]
+```
+
+HashiCorp providers download from `releases.hashicorp.com`; most partner and community providers, and OpenTofu's registry, redirect GitHub release downloads to GitHub's asset hosts. Every redirect is checked against the allowlist.
+
+`[terraform.registries]` maps provider source hostnames to their `providers.v1` base URLs. The default maps `registry.terraform.io` and `registry.opentofu.org`; setting the table replaces that default, and hosts it does not list return 404.
+
+Point Terraform or OpenTofu at the proxy with a [network mirror](https://developer.hashicorp.com/terraform/cli/config/config-file#network_mirror) in the CLI configuration (`~/.terraformrc`, or `TF_CLI_CONFIG_FILE`); `middles configure --only terraform` writes it. Provider source addresses in your configuration stay unchanged:
+
+```hcl
+provider_installation {
+  network_mirror {
+    url = "https://middles.example.com/terraform/"
+  }
+}
+```
+
+**Terraform requires an `https:` network mirror URL**. Enable middles' own [HTTPS listener](#https-listener) and trust its local CA, or put TLS ingress in front of it as described under Deployment boundary.
+
+The proxy serves `/terraform/{hostname}/{namespace}/{type}/index.json`, `/{version}.json` and the archives those documents reference. Each archive is listed with the registry's `zh:` SHA-256 checksum, which Terraform verifies after download; archives stream unchanged from the registry's download URL. Lock files keep working: the proxy never rewrites archives, so `zh:` checksums recorded against the registry still match.
+
+Provider registries publish no publication time, so **age is measured from this proxy's first observation** of each version, like Composer. The first listing of a provider starts the waiting period for all of its versions; a fresh seven-day deployment blocks Terraform providers for seven days. The observed identity includes the version's protocols and platform list, and a change restarts its wait. Set `[terraform] min_age_days = 0` to disable the wait. Persist the SQLite database. Monthly download thresholds and hook denial are unavailable and fail validation when enabled, including inherited values. Terraform has no OSV ecosystem, so `advisories = "deny"` also fails validation and `report` has no effect.
+
+The proxy relays the registry's checksum over HTTPS but does not verify the registry's GPG signature over its `SHA256SUMS` file, which Terraform checks when it installs from a registry directly. Through the mirror, the checksum is Terraform's only authentication of the archive.
+
+#### Plugin cache directory
+
+With `plugin_cache_dir` set, every complete download whose SHA-256 matches the registry's checksum is also unpacked into `HOSTNAME/NAMESPACE/TYPE/VERSION/OS_ARCH/`, the layout of Terraform's [plugin cache](https://developer.hashicorp.com/terraform/cli/config/config-file#provider-plugin-cache). Only providers that passed policy appear there. Use the directory as `plugin_cache_dir` or `TF_PLUGIN_CACHE_DIR` for runs on the same host or a shared volume, or as a [`filesystem_mirror`](https://developer.hashicorp.com/terraform/cli/config/config-file#filesystem_mirror) path, which also works without HTTPS:
+
+```hcl
+provider_installation {
+  filesystem_mirror {
+    path    = "/var/lib/middles/terraform-plugins"
+    include = ["registry.terraform.io/*/*"]
+  }
+}
+```
+
+The proxy only writes to the directory; it does not serve archives from it, because a re-packed archive would not match lock files' `zh:` checksums. Range and HEAD requests, interrupted transfers and checksum mismatches leave it unchanged, and an existing platform directory is never replaced. Unpacking rejects symbolic links and paths outside the target, and `max_archive_mb` (default 2048) bounds both the archive and its unpacked size. Staging files start with `.middles-` and sit beside the version's platform directories until they are renamed into place. Files keep the permission bits recorded in the archive.
+
+To fill it without a Terraform client, fetch an archive through the proxy:
+
+```sh
+curl -fsS http://127.0.0.1:6280/terraform/registry.terraform.io/hashicorp/random/3.6.0.json
+curl -fsS -o /dev/null http://127.0.0.1:6280/terraform/registry.terraform.io/hashicorp/random/3.6.0/darwin_arm64/terraform-provider-random_3.6.0_darwin_arm64.zip
+```
+
+Checked on 2026-12-11 with Terraform 1.16.4 and the live `registry.terraform.io` (`hashicorp/random` 3.6.0, `darwin_arm64`): the archive matched the registry checksum, and Terraform installed it both from the directory as a `filesystem_mirror` and as `plugin_cache_dir` (with a registry lock file, it reported "Using hashicorp/random v3.6.0 from the shared cache directory"). Without a lock file entry, Terraform 1.4 and later download again rather than trust a plugin cache. Through the [HTTPS listener](#https-listener) as a `network_mirror`, Terraform 1.16.4 reported "Installed hashicorp/random v3.6.0 (verified checksum)", and middles unpacked the archive into `plugin_cache_dir`. A lock file written through the mirror records only the installing platform's `h1:` hash; run `terraform providers lock -platform=...` for others.
+
+### HTTPS listener
+
+Clients that refuse plain HTTP, such as Terraform's network mirror, can use a second listener that serves the same routes over TLS:
+
+```toml
+[tls]
+enabled = true
+listen = "127.0.0.1:6281"
+public_url = "https://127.0.0.1:6281"
+dir = "data/tls"                               # managed local CA
+hostnames = ["localhost", "127.0.0.1", "::1"]  # names the certificate covers
+```
+
+```sh
+middles --config middles.toml tls init      # create the CA (the server also does this on first start)
+middles --config middles.toml tls install --dry-run
+middles --config middles.toml tls install   # add it to the system trust store
+middles --config middles.toml configure --only terraform
+```
+
+middles keeps a local certificate authority in `tls.dir` (`ca.pem`, and `ca-key.pem` with mode 0600 in a 0700 directory). At start-up, and daily after that, it issues a 30-day ECDSA server certificate for `hostnames` from that CA in memory; only the CA needs trusting, once. **The CA carries critical name constraints limited to `hostnames`**, so its key cannot vouch for any other site: macOS and OpenSSL reject a certificate for another name signed with it, and the start-up check refuses `hostnames` the CA does not cover. After changing `hostnames`, run `middles tls init --force` and install the new CA again, then remove the old one from the trust store by hand, since `uninstall` only knows the current CA. `tls.public_url`'s host must be among `hostnames`. Keep `tls.dir` private and back it up with the database if clients should keep trusting it.
+
+`tls install` runs, through `sudo` unless already root:
+
+| System | Commands |
+| --- | --- |
+| macOS | `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem` |
+| Fedora, RHEL | copy to `/etc/pki/ca-trust/source/anchors/middles-local-ca.crt`, `update-ca-trust extract` |
+| Arch | copy to `/etc/ca-certificates/trust-source/anchors/`, `trust extract-compat` |
+| openSUSE | copy to `/usr/share/pki/trust/anchors/`, `update-ca-certificates` |
+| Debian, Ubuntu, Alpine | copy to `/usr/local/share/ca-certificates/`, `update-ca-certificates` |
+
+`tls uninstall` reverses them (on macOS, `remove-trusted-cert` and `delete-certificate` by the CA's unique common name). `--dry-run` prints the commands with the CA's SHA-256 fingerprint. Terraform, OpenTofu and other Go programs, curl and most system tools read these stores; Node.js, Java and Firefox keep their own and need `NODE_EXTRA_CA_CERTS`, `keytool` or the browser settings instead.
+
+To use your own certificate, set `tls.cert` (PEM chain) and `tls.key`; middles then neither creates nor installs a CA, and reloads the files only on restart. Absolute URLs in proxied metadata (npm tarballs, Composer dists) keep using `public_url`, so clients of other ecosystems may stay on plain HTTP; Terraform's mirror documents use relative URLs and stay on the HTTPS listener.
+
+Checked on 2026-12-11 on macOS: `security verify-cert` and OpenSSL accept the issued certificates and reject one for another name signed with the CA. `tls install` added the CA to the System keychain, Terraform 1.16.4 then installed a provider through the listener, and `tls uninstall` removed the certificate and its trust setting. The Linux trust-store commands have not been run on a Linux host.
+
 ## Policies
 
 ```toml
@@ -340,6 +444,7 @@ Unspecified ecosystem values inherit the global policy. A day is exactly 86,400 
 | Composer | Reported time plus durable local first observation | Packagist `monthly`, package-wide |
 | RubyGems | Compact info publication `created_at`, per version/platform | Unavailable; effective threshold must be zero |
 | Homebrew | Durable local observation of signed formula definition and verified per-platform bottle graph | Unavailable; effective threshold must be zero |
+| Terraform | Durable local first observation of each provider version | Unavailable; effective threshold must be zero |
 
 Monthly windows follow each provider's semantics; they are not a single synchronized measurement. Counts are popularity signals, not unique users, evidence of safety, or downloads of the selected version. Missing statistics, malformed responses, rate limits, and upstream failures deny access when a threshold is enabled. The service does not substitute a fabricated zero or serve expired data on failure.
 
@@ -393,7 +498,7 @@ stripping reverse-proxy prefix.
 Each release includes `ecosystem`, `package`, `release`, `full_downloads`,
 `range_transfers`, `bytes`, `first_download`, and `last_download`. Totals also
 include distinct `packages` and `releases`; the same package name in two
-ecosystems counts separately. For RubyGems, `release` includes the platform suffix for non-`ruby` gems. For Homebrew, `release` includes the version, rebuild, platform and a hash binding the child manifest, content and formula definition. For npm and Composer, `release` is the version;
+ecosystems counts separately. For RubyGems, `release` includes the platform suffix for non-`ruby` gems. For Homebrew, `release` includes the version, rebuild, platform and a hash binding the child manifest, content and formula definition. For Terraform, `package` is the provider address including its hostname, and `release` is `VERSION_OS_ARCH`. For npm and Composer, `release` is the version;
 for Python it is the exact wheel or source filename. Timestamps are Unix seconds
 in UTC, and first/last timestamps are null when no transfers have been recorded.
 The optional `ecosystem` and exact `package` filters apply to the entire report;
@@ -525,6 +630,7 @@ for throughput, latency, durability settings, and workload limitations.
 
 - [npm package metadata](https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md) and [download counts](https://github.com/npm/registry/blob/main/docs/download-counts.md)
 - [Python Simple repository API](https://packaging.python.org/en/latest/specifications/simple-repository-api/) and [PyPI Stats API](https://pypistats.org/api/)
+- [Terraform provider registry protocol](https://developer.hashicorp.com/terraform/internals/provider-registry-protocol) and [provider network mirror protocol](https://developer.hashicorp.com/terraform/internals/provider-network-mirror-protocol)
 - [Composer repository protocol](https://getcomposer.org/doc/05-repositories.md), [Composer schema](https://getcomposer.org/doc/04-schema.md), and [Packagist statistics](https://packagist.org/apidoc)
 
 RubyGems references: [compact index metadata](https://guides.rubygems.org/rubygems-org-compact-index-api/), [publication and download APIs](https://guides.rubygems.org/rubygems-org-api/), and [native extensions](https://guides.rubygems.org/specification-reference/#extensions).

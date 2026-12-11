@@ -30,12 +30,13 @@ pub enum Client {
     Bundler,
     Homebrew,
     Apt,
+    Terraform,
 }
 
 impl Client {
     /// Must list every variant; `plan` iterates this so no client is silently
     /// left out of the report.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Npm,
         Self::Yarn,
         Self::Bun,
@@ -45,9 +46,9 @@ impl Client {
         Self::Bundler,
         Self::Homebrew,
         Self::Apt,
+        Self::Terraform,
     ];
-    pub const NAMES: &str =
-        "npm (also pnpm, yarn1), yarn, bun, pip, uv, composer, bundler, homebrew, apt";
+    pub const NAMES: &str = "npm (also pnpm, yarn1), yarn, bun, pip, uv, composer, bundler, homebrew, apt, terraform (also tofu)";
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         Ok(match value.trim().to_ascii_lowercase().as_str() {
@@ -60,6 +61,7 @@ impl Client {
             "bundler" | "rubygems" => Self::Bundler,
             "homebrew" | "brew" => Self::Homebrew,
             "apt" => Self::Apt,
+            "terraform" | "tofu" | "opentofu" => Self::Terraform,
             other => bail!("unknown client {other:?}; expected one of {}", Self::NAMES),
         })
     }
@@ -74,6 +76,7 @@ impl Client {
             Self::Bundler => "bundler",
             Self::Homebrew => "homebrew",
             Self::Apt => "apt",
+            Self::Terraform => "terraform",
         }
     }
 }
@@ -262,6 +265,11 @@ pub fn plan(
                 "[apt] enabled = false in the configuration; pass --only apt to configure it anyway"
                     .to_owned(),
             )
+        } else if client == Client::Terraform && !config.terraform.enabled && !explicit {
+            Some(
+                "[terraform] enabled = false in the configuration; pass --only terraform to configure it anyway"
+                    .to_owned(),
+            )
         } else {
             None
         };
@@ -277,6 +285,7 @@ pub fn plan(
                 Client::Bundler => bundler(url, env)?,
                 Client::Homebrew => homebrew(url, env)?,
                 Client::Apt => apt(config, url, env)?,
+                Client::Terraform => terraform(config, url, env)?,
             },
         });
     }
@@ -1297,4 +1306,304 @@ fn apt(config: &Config, url: &str, env: &Environment) -> anyhow::Result<Change> 
             })
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Terraform / OpenTofu (HCL CLI configuration)
+
+/// A top-level HCL item: a block with its brace offsets, or an attribute
+/// with the byte span of its value.
+#[derive(Debug)]
+enum HclItem {
+    Block {
+        name: String,
+        open: usize,
+        close: usize,
+    },
+    Attribute {
+        name: String,
+        value: (usize, usize),
+    },
+}
+
+/// Lists the top-level items of an HCL body. Strings and `#`, `//` and
+/// `/* */` comments are skipped; heredocs and unbalanced braces return `None`
+/// so the caller leaves the file alone.
+fn hcl_items(text: &str) -> Option<Vec<HclItem>> {
+    let bytes = text.as_bytes();
+    let mut items = Vec::new();
+    let mut i = 0;
+    // Skips whitespace, comments and (when `lines`) newlines.
+    let skip = |mut i: usize, lines: bool| -> Option<usize> {
+        loop {
+            match bytes.get(i) {
+                Some(b' ' | b'\t' | b'\r') => i += 1,
+                Some(b'\n') if lines => i += 1,
+                Some(b'#') => i = text[i..].find('\n').map_or(bytes.len(), |n| i + n),
+                Some(b'/') if bytes.get(i + 1) == Some(&b'/') => {
+                    i = text[i..].find('\n').map_or(bytes.len(), |n| i + n)
+                }
+                Some(b'/') if bytes.get(i + 1) == Some(&b'*') => {
+                    i = i + 2 + text[i + 2..].find("*/")? + 2
+                }
+                _ => return Some(i),
+            }
+        }
+    };
+    // Returns the offset just past a string literal starting at `i`.
+    let string_end = |mut i: usize| -> Option<usize> {
+        i += 1;
+        loop {
+            match bytes.get(i)? {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                b'\n' => return None,
+                _ => i += 1,
+            }
+        }
+    };
+    // Returns the offset of the brace matching the one at `open`.
+    let matching = |open: usize| -> Option<usize> {
+        let (mut depth, mut i) = (0usize, open);
+        loop {
+            i = skip(i, true)?;
+            match bytes.get(i)? {
+                b'"' => i = string_end(i)?,
+                b'<' if bytes.get(i + 1) == Some(&b'<') => return None,
+                b'{' => {
+                    depth += 1;
+                    i += 1
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                    i += 1
+                }
+                _ => i += 1,
+            }
+        }
+    };
+    loop {
+        i = skip(i, true)?;
+        if i >= bytes.len() {
+            return Some(items);
+        }
+        let start = i;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+        {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let name = text[start..i].to_owned();
+        i = skip(i, false)?;
+        while bytes.get(i) == Some(&b'"') {
+            i = skip(string_end(i)?, false)?;
+        }
+        match bytes.get(i)? {
+            b'{' => {
+                let close = matching(i)?;
+                items.push(HclItem::Block {
+                    name,
+                    open: i,
+                    close,
+                });
+                i = close + 1;
+            }
+            b'=' => {
+                let value_start = skip(i + 1, false)?;
+                let mut end = value_start;
+                // A value runs to the end of the line, across any braces it opens.
+                while let Some(&b) = bytes.get(end) {
+                    match b {
+                        b'\n' => break,
+                        b'"' => end = string_end(end)?,
+                        b'{' | b'[' => {
+                            let close = if b == b'{' {
+                                matching(end)?
+                            } else {
+                                end + text[end..].find(']')?
+                            };
+                            end = close + 1
+                        }
+                        b'#' => break,
+                        b'/' if matches!(bytes.get(end + 1), Some(b'/' | b'*')) => break,
+                        _ => end += 1,
+                    }
+                }
+                let value_end = start_trimmed(text, value_start, end);
+                items.push(HclItem::Attribute {
+                    name,
+                    value: (value_start, value_end),
+                });
+                i = end;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn start_trimmed(text: &str, start: usize, end: usize) -> usize {
+    start + text[start..end].trim_end().len()
+}
+
+fn hcl_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The HTTPS mirror URL and whether its certificate comes from middles' CA.
+fn terraform_mirror(config: &Config, url: &str) -> Option<(String, bool)> {
+    if url.starts_with("https://") {
+        Some((format!("{url}/terraform/"), false))
+    } else if config.tls.enabled {
+        let base = config.tls.public_url.trim_end_matches('/');
+        Some((format!("{base}/terraform/"), config.tls.cert.is_none()))
+    } else {
+        None
+    }
+}
+
+fn terraform(config: &Config, url: &str, env: &Environment) -> anyhow::Result<Change> {
+    let default = env.home.join(".terraformrc");
+    let path = env
+        .var("TF_CLI_CONFIG_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default.clone());
+    let Some((mirror, managed)) = terraform_mirror(config, url) else {
+        return Ok(Change::skipped(
+            Client::Terraform,
+            format!(
+                "Terraform requires an https network mirror; set [tls] enabled = true or pass --url https://... ({url} is plain HTTP)"
+            ),
+        ));
+    };
+    let shown = env.display(&path);
+    let existing = read(&path)?;
+    let mut notes = Vec::new();
+    if path == default && env.home.join(".tofurc").exists() {
+        notes.push(
+            "OpenTofu reads ~/.tofurc instead of ~/.terraformrc while it exists; set TF_CLI_CONFIG_FILE or add the same block there".to_owned(),
+        );
+    }
+    let block = format!(
+        "# middles: install Terraform and OpenTofu providers through the policy proxy.\nprovider_installation {{\n  network_mirror {{\n    url = {}\n  }}\n}}\n",
+        hcl_string(&mirror)
+    );
+    let text = existing.clone().unwrap_or_default();
+    let Some(items) = hcl_items(&text) else {
+        return Ok(Change {
+            client: Client::Terraform,
+            path: Some(path),
+            outcome: Outcome::Skipped(format!("could not parse {shown}; add this block by hand")),
+            content: Some(block),
+            notes,
+            steps: Vec::new(),
+        });
+    };
+    let installations: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            HclItem::Block {
+                name, open, close, ..
+            } if name == "provider_installation" => Some((*open, *close)),
+            _ => None,
+        })
+        .collect();
+    let manual = |reason: String, notes: Vec<String>| Change {
+        client: Client::Terraform,
+        path: Some(path.clone()),
+        outcome: Outcome::Skipped(reason),
+        content: None,
+        notes,
+        steps: Vec::new(),
+    };
+    let content = match installations[..] {
+        [] => {
+            let mut content = text.clone();
+            if !content.is_empty() {
+                if !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                content.push('\n');
+            }
+            content.push_str(&block);
+            content
+        }
+        [(open, close)] => {
+            let inner = &text[open + 1..close];
+            let methods = hcl_items(inner).unwrap_or_default();
+            let mirror_body = match &methods[..] {
+                [HclItem::Block { name, open, close }] if name == "network_mirror" => {
+                    Some((open + 1, *close))
+                }
+                _ => None,
+            };
+            let Some((body_start, body_end)) = mirror_body else {
+                let names: Vec<_> = methods
+                    .iter()
+                    .map(|m| match m {
+                        HclItem::Block { name, .. } | HclItem::Attribute { name, .. } => {
+                            name.as_str()
+                        }
+                    })
+                    .collect();
+                return Ok(manual(
+                    format!(
+                        "provider_installation in {shown} already uses {}; add network_mirror {{ url = {} }} by hand",
+                        if names.is_empty() {
+                            "no methods".to_owned()
+                        } else {
+                            names.join(", ")
+                        },
+                        hcl_string(&mirror)
+                    ),
+                    notes,
+                ));
+            };
+            let offset = open + 1 + body_start;
+            let body = &text[offset..open + 1 + body_end];
+            let url_value = hcl_items(body).and_then(|items| {
+                items.into_iter().find_map(|item| match item {
+                    HclItem::Attribute { name, value } if name == "url" => Some(value),
+                    _ => None,
+                })
+            });
+            let Some((start, end)) = url_value else {
+                return Ok(manual(
+                    format!("the network_mirror in {shown} has no url to update; edit it by hand"),
+                    notes,
+                ));
+            };
+            let (start, end) = (offset + start, offset + end);
+            let old = text[start..end].trim_matches('"').to_owned();
+            if old != mirror {
+                notes.push(format!("replaced network_mirror url (was {old})"));
+            }
+            format!("{}{}{}", &text[..start], hcl_string(&mirror), &text[end..])
+        }
+        _ => {
+            return Ok(manual(
+                format!("{shown} has more than one provider_installation block; fix it by hand"),
+                notes,
+            ));
+        }
+    };
+    let mut change = Change::edited(Client::Terraform, path, existing.as_deref(), content, notes);
+    if managed && change.outcome != Outcome::Unchanged {
+        change.notes.push(
+            "the HTTPS listener uses middles' local CA; trust it once with `middles tls install`"
+                .to_owned(),
+        );
+    }
+    if change.outcome != Outcome::Unchanged {
+        change.notes.push(
+            "every provider now installs through the proxy; provider hosts missing from [terraform.registries] cannot be installed".to_owned(),
+        );
+    }
+    Ok(change)
 }

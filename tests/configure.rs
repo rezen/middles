@@ -87,10 +87,12 @@ fn fresh_home_gets_every_client_file_once() {
     ] {
         assert_eq!(find(&changes, client).outcome, Outcome::Create, "{client}");
     }
-    assert!(matches!(
-        find(&changes, Client::Apt).outcome,
-        Outcome::Skipped(_)
-    ));
+    for client in [Client::Apt, Client::Terraform] {
+        assert!(matches!(
+            find(&changes, client).outcome,
+            Outcome::Skipped(_)
+        ));
+    }
 
     assert_eq!(
         read(&home.join(".npmrc")),
@@ -133,7 +135,10 @@ fn fresh_home_gets_every_client_file_once() {
 
     // A second run finds everything in place and rewrites nothing.
     let again = run(&homebrew_config(), URL, &[], &env);
-    for change in again.iter().filter(|c| c.client != Client::Apt) {
+    for change in again
+        .iter()
+        .filter(|c| !matches!(c.client, Client::Apt | Client::Terraform))
+    {
         assert_eq!(change.outcome, Outcome::Unchanged, "{}", change.client);
     }
     let zshrc_again = read(&home.join(".zshrc"));
@@ -816,5 +821,131 @@ fn bunfig_install_registry_is_set() {
         )
         .outcome,
         Outcome::Unchanged
+    );
+}
+
+fn terraform_config() -> Config {
+    let mut config = Config::default();
+    config.terraform.enabled = true;
+    config.tls.enabled = true;
+    config
+}
+
+#[test]
+fn terraform_needs_https_and_follows_enabled_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = environment(dir.path(), Os::Macos);
+    let changes = setup::plan(&Config::default(), URL, &[], &[], &env).unwrap();
+    assert!(matches!(
+        &find(&changes, Client::Terraform).outcome,
+        Outcome::Skipped(reason) if reason.contains("[terraform] enabled = false")
+    ));
+    let mut config = terraform_config();
+    config.tls.enabled = false;
+    let changes = setup::plan(&config, URL, &[], &[], &env).unwrap();
+    assert!(matches!(
+        &find(&changes, Client::Terraform).outcome,
+        Outcome::Skipped(reason) if reason.contains("https network mirror")
+    ));
+    // An HTTPS proxy URL (for example behind ingress) is used directly.
+    let changes = run(
+        &config,
+        "https://middles.example.com",
+        &[Client::Terraform],
+        &env,
+    );
+    assert_eq!(find(&changes, Client::Terraform).outcome, Outcome::Create);
+    assert!(
+        read(&dir.path().join(".terraformrc"))
+            .contains("url = \"https://middles.example.com/terraform/\"")
+    );
+}
+
+#[test]
+fn terraform_rc_is_created_then_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let env = environment(home, Os::Linux);
+    let changes = run(&terraform_config(), URL, &[], &env);
+    let change = find(&changes, Client::Terraform);
+    assert_eq!(change.outcome, Outcome::Create);
+    assert!(
+        change
+            .notes
+            .iter()
+            .any(|n| n.contains("middles tls install"))
+    );
+    assert_eq!(
+        read(&home.join(".terraformrc")),
+        "# middles: install Terraform and OpenTofu providers through the policy proxy.\nprovider_installation {\n  network_mirror {\n    url = \"https://127.0.0.1:6281/terraform/\"\n  }\n}\n"
+    );
+    let again = run(&terraform_config(), URL, &[], &env);
+    assert_eq!(find(&again, Client::Terraform).outcome, Outcome::Unchanged);
+}
+
+#[test]
+fn terraform_rc_is_edited_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("custom.tfrc");
+    let mut env = environment(home, Os::Macos);
+    env.vars
+        .insert("TF_CLI_CONFIG_FILE".into(), path.display().to_string());
+    write(
+        &path,
+        "plugin_cache_dir = \"$HOME/.terraform.d/plugin-cache\" # keep\ncredentials \"app.terraform.io\" {\n  token = \"x}{\"\n}\n/* old { */\nprovider_installation {\n  // mirror\n  network_mirror {\n    url     = \"https://old.example/terraform/\" # was\n    include = [\"registry.terraform.io/*/*\"]\n  }\n}",
+    );
+    let changes = run(&terraform_config(), URL, &[], &env);
+    let change = find(&changes, Client::Terraform);
+    assert_eq!(change.outcome, Outcome::Update);
+    assert!(
+        change
+            .notes
+            .iter()
+            .any(|n| n.contains("was https://old.example/terraform/"))
+    );
+    assert_eq!(
+        read(&path),
+        "plugin_cache_dir = \"$HOME/.terraform.d/plugin-cache\" # keep\ncredentials \"app.terraform.io\" {\n  token = \"x}{\"\n}\n/* old { */\nprovider_installation {\n  // mirror\n  network_mirror {\n    url     = \"https://127.0.0.1:6281/terraform/\" # was\n    include = [\"registry.terraform.io/*/*\"]\n  }\n}"
+    );
+
+    // A file without an installation block gets one appended.
+    write(&path, "plugin_cache_dir = \"/tmp/cache\"");
+    run(&terraform_config(), URL, &[], &env);
+    assert_eq!(
+        read(&path),
+        "plugin_cache_dir = \"/tmp/cache\"\n\n# middles: install Terraform and OpenTofu providers through the policy proxy.\nprovider_installation {\n  network_mirror {\n    url = \"https://127.0.0.1:6281/terraform/\"\n  }\n}\n"
+    );
+}
+
+#[test]
+fn terraform_leaves_other_installation_methods_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join(".terraformrc");
+    let env = environment(home, Os::Macos);
+    let original = "provider_installation {\n  filesystem_mirror {\n    path = \"/mirror\"\n  }\n  direct {}\n}\n";
+    write(&path, original);
+    let changes = run(&terraform_config(), URL, &[], &env);
+    assert!(matches!(
+        &find(&changes, Client::Terraform).outcome,
+        Outcome::Skipped(reason) if reason.contains("filesystem_mirror, direct")
+    ));
+    assert_eq!(read(&path), original);
+
+    write(&path, "x = <<EOT\n{\nEOT\n");
+    let changes = run(&terraform_config(), URL, &[], &env);
+    assert!(matches!(
+        &find(&changes, Client::Terraform).outcome,
+        Outcome::Skipped(reason) if reason.contains("could not parse")
+    ));
+    write(&path, "");
+    fs::write(home.join(".tofurc"), "").unwrap();
+    let changes = run(&terraform_config(), URL, &[], &env);
+    assert!(
+        find(&changes, Client::Terraform)
+            .notes
+            .iter()
+            .any(|n| n.contains(".tofurc"))
     );
 }

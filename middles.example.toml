@@ -68,6 +68,37 @@ advisories = "off"
 # architectures = ["amd64"]
 # osv_ecosystem = "Debian:12" # Ubuntu LTS example: Ubuntu:24.04:LTS
 
+[terraform]
+# Provider network mirror for Terraform/OpenTofu. Clients require an HTTPS URL; see [tls].
+enabled = false
+# Age counts from this proxy's first observation of each version.
+# min_age_days = 7
+min_monthly_downloads = 0
+install_hooks = "report"
+advisories = "off"
+# Unpack verified downloads in Terraform's plugin cache layout
+# (HOSTNAME/NAMESPACE/TYPE/VERSION/OS_ARCH/); use it as plugin_cache_dir or a filesystem_mirror.
+# plugin_cache_dir = "data/terraform-plugins"
+max_archive_mb = 2048
+# Add the archive hosts to upstream.artifact_hosts, e.g. releases.hashicorp.com,
+# objects.githubusercontent.com and release-assets.githubusercontent.com.
+# [terraform.registries]
+# "registry.terraform.io" = "https://registry.terraform.io/v1/providers/"
+# "registry.opentofu.org" = "https://registry.opentofu.org/v1/providers/"
+
+[tls]
+# A second listener serving the same routes over HTTPS, for Terraform's mirror.
+enabled = false
+listen = "127.0.0.1:6281"
+public_url = "https://127.0.0.1:6281"
+# Managed local CA; trust it with `middles tls install`. The CA is constrained
+# to these names, so re-run `middles tls init --force` after changing them.
+dir = "data/tls"
+hostnames = ["localhost", "127.0.0.1", "::1"]
+# Or bring your own PEM chain and key:
+# cert = "/etc/middles/tls/cert.pem"
+# key = "/etc/middles/tls/key.pem"
+
 [cache]
 path = "data/cache.sqlite3"
 memory_mb = 64

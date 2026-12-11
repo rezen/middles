@@ -50,7 +50,7 @@ fn osv_ecosystem(ecosystem: Ecosystem) -> Result<&'static str> {
         Ecosystem::Pip => Ok("PyPI"),
         Ecosystem::Composer => Ok("Packagist"),
         Ecosystem::Rubygems => Ok("RubyGems"),
-        Ecosystem::Homebrew | Ecosystem::Apt => Err(Error::bad(
+        Ecosystem::Homebrew | Ecosystem::Apt | Ecosystem::Terraform => Err(Error::bad(
             "advisory inspection is unavailable for this ecosystem",
         )),
     }

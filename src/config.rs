@@ -2,7 +2,7 @@ use crate::policy::Policy;
 use crate::registry::Ecosystem;
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -19,7 +19,43 @@ pub struct Config {
     pub rubygems: Override,
     pub homebrew: Homebrew,
     pub apt: Apt,
+    pub terraform: Terraform,
+    pub tls: Tls,
     pub upstream: Upstream,
+}
+
+/// An optional HTTPS listener serving the same routes, for clients such as
+/// Terraform that refuse plain HTTP.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tls {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+    /// The HTTPS base URL clients use; `middles configure` points Terraform here.
+    pub public_url: String,
+    /// Holds the managed local CA (`ca.pem`, `ca-key.pem`).
+    pub dir: PathBuf,
+    /// Names the managed certificate covers; the CA is constrained to them.
+    pub hostnames: Vec<String>,
+    /// Your own PEM certificate chain and key instead of the managed CA.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+}
+
+impl Default for Tls {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:6281".parse().unwrap(),
+            public_url: "https://127.0.0.1:6281".into(),
+            dir: "data/tls".into(),
+            hostnames: ["localhost", "127.0.0.1", "::1"]
+                .map(str::to_owned)
+                .to_vec(),
+            cert: None,
+            key: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, serde::Serialize)]
@@ -83,6 +119,45 @@ impl Default for Apt {
             policy: Override::default(),
             max_index_mb: 96,
             repos: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Terraform {
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub policy: Override,
+    /// Provider source hostname -> that registry's `providers.v1` base URL.
+    pub registries: BTreeMap<String, String>,
+    /// Unpack verified archives here in Terraform's plugin cache layout:
+    /// HOSTNAME/NAMESPACE/TYPE/VERSION/OS_ARCH/.
+    pub plugin_cache_dir: Option<PathBuf>,
+    /// Upper bound for one archive and for its unpacked contents.
+    pub max_archive_mb: u64,
+}
+
+impl Default for Terraform {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            policy: Override::default(),
+            registries: [
+                (
+                    "registry.terraform.io",
+                    "https://registry.terraform.io/v1/providers/",
+                ),
+                (
+                    "registry.opentofu.org",
+                    "https://registry.opentofu.org/v1/providers/",
+                ),
+            ]
+            .into_iter()
+            .map(|(host, url)| (host.to_owned(), url.to_owned()))
+            .collect(),
+            plugin_cache_dir: None,
+            max_archive_mb: 2048,
         }
     }
 }
@@ -152,6 +227,8 @@ impl Default for Config {
             rubygems: Override::default(),
             homebrew: Homebrew::default(),
             apt: Apt::default(),
+            terraform: Terraform::default(),
+            tls: Tls::default(),
             upstream: Upstream::default(),
         }
     }
@@ -206,6 +283,7 @@ impl Config {
             Ecosystem::Rubygems => &self.rubygems,
             Ecosystem::Homebrew => &self.homebrew.policy,
             Ecosystem::Apt => &self.apt.policy,
+            Ecosystem::Terraform => &self.terraform.policy,
         };
         Policy {
             install_hooks: o.install_hooks.unwrap_or(self.policy.install_hooks),
@@ -439,6 +517,101 @@ impl Config {
                         );
                     }
                 }
+            }
+        }
+        if self.terraform.enabled {
+            self.validate_terraform()?;
+        }
+        self.validate_tls()?;
+        Ok(())
+    }
+
+    fn validate_tls(&self) -> anyhow::Result<()> {
+        let tls = &self.tls;
+        let url = url::Url::parse(&tls.public_url).context("invalid tls.public_url")?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            bail!(
+                "tls.public_url must be an absolute HTTPS URL without credentials, query, or fragment"
+            );
+        }
+        if tls.cert.is_some() != tls.key.is_some() {
+            bail!("tls.cert and tls.key must be set together");
+        }
+        if tls.hostnames.is_empty()
+            || tls.hostnames.len() > 32
+            || tls.hostnames.iter().any(|h| !crate::tls::hostname(h))
+            || !tls
+                .hostnames
+                .iter()
+                .any(|h| h.parse::<std::net::IpAddr>().is_err())
+        {
+            bail!(
+                "tls.hostnames needs 1-32 lowercase DNS names or IP addresses, including at least one DNS name"
+            );
+        }
+        if tls.enabled && tls.listen == self.listen {
+            bail!("tls.listen must differ from listen");
+        }
+        if tls.enabled && tls.cert.is_none() {
+            let host = crate::tls::url_host(&url);
+            if !tls.hostnames.contains(&host) {
+                bail!("tls.hostnames must include the tls.public_url host {host:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_terraform(&self) -> anyhow::Result<()> {
+        let policy = self.policy_for(Ecosystem::Terraform);
+        if policy.min_monthly_downloads != 0 {
+            bail!(
+                "Terraform monthly download evidence is unavailable; set [terraform] min_monthly_downloads = 0"
+            );
+        }
+        if policy.install_hooks == crate::inspection::HookPolicy::Deny {
+            bail!(
+                "Terraform install-hook enforcement is unavailable; set [terraform] install_hooks = \"report\""
+            );
+        }
+        if policy.advisories == crate::policy::AdvisoryPolicy::Deny {
+            bail!(
+                "advisory denial is unavailable for Terraform; explicitly set advisories = \"off\" or \"report\""
+            );
+        }
+        let t = &self.terraform;
+        if t.registries.is_empty()
+            || t.registries.len() > 16
+            || t.max_archive_mb == 0
+            || t.max_archive_mb > 65_536
+            || t.plugin_cache_dir
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            bail!(
+                "Terraform requires 1-16 registries, max_archive_mb within 1-65536, and a non-empty plugin_cache_dir when set"
+            );
+        }
+        for (host, base) in &t.registries {
+            if !crate::registry::terraform::hostname(host) {
+                bail!("Terraform registry keys must be lowercase provider source hostnames");
+            }
+            let u = url::Url::parse(base).context("invalid Terraform registry URL")?;
+            if u.host_str().is_none()
+                || !(u.scheme() == "https" || self.upstream.allow_http && u.scheme() == "http")
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.query().is_some()
+                || u.fragment().is_some()
+            {
+                bail!(
+                    "Terraform registry URLs require HTTPS, no credentials/query/fragment (allow_http is for local tests)"
+                );
             }
         }
         Ok(())

@@ -9,6 +9,7 @@ pub mod policy;
 pub mod registry;
 pub mod setup;
 mod stats;
+pub mod tls;
 
 use axum::{
     Router,
@@ -135,6 +136,7 @@ impl App {
             .layer(CompressionLayer::new())
             .merge(registry::homebrew::routes())
             .merge(registry::apt::routes())
+            .merge(registry::terraform::routes())
             .layer(TraceLayer::new_for_http())
             .with_state(self)
     }
@@ -220,7 +222,7 @@ impl App {
                 "/downloads/monthly",
             ),
             // Configuration validation rejects a nonzero RubyGems threshold.
-            Ecosystem::Rubygems | Ecosystem::Homebrew | Ecosystem::Apt => {
+            Ecosystem::Rubygems | Ecosystem::Homebrew | Ecosystem::Apt | Ecosystem::Terraform => {
                 return Err(Error::internal("no monthly download evidence provider"));
             }
         };
@@ -292,6 +294,18 @@ impl App {
         identity: Option<stats::Identity>,
         head: bool,
     ) -> Result<Response> {
+        self.stream_download_capture(raw, headers, identity, head, None)
+            .await
+    }
+    /// Like `stream_download_method`, but also hands a complete 200 body to `capture`.
+    pub(crate) async fn stream_download_capture(
+        &self,
+        raw: &str,
+        headers: HeaderMap,
+        identity: Option<stats::Identity>,
+        head: bool,
+        capture: Option<Capture>,
+    ) -> Result<Response> {
         let permit = self
             .artifact_permits
             .clone()
@@ -336,7 +350,7 @@ impl App {
                 )));
             }
             return self
-                .stream_response(response, permit, identity, head, None)
+                .stream_response(response, permit, identity, head, None, capture)
                 .await;
         }
         unreachable!()
@@ -348,6 +362,7 @@ impl App {
         identity: Option<stats::Identity>,
         head: bool,
         expected_bytes: Option<u64>,
+        capture: Option<Capture>,
     ) -> Result<Response> {
         let mut builder = Response::builder()
             .status(response.status())
@@ -368,6 +383,7 @@ impl App {
         let length = response.content_length();
         let partial = response.status() == StatusCode::PARTIAL_CONTENT;
         let identity = identity.filter(|_| response.status() == StatusCode::OK || partial);
+        let capture = capture.filter(|_| response.status() == StatusCode::OK);
         let store = self.store.clone();
         if head {
             return builder
@@ -375,12 +391,29 @@ impl App {
                 .map_err(|_| Error::internal("invalid upstream headers"));
         }
         let stream = stream::unfold(
-            (response.bytes_stream(), permit, identity, store, 0u64),
-            move |(mut chunks, permit, mut identity, store, mut bytes)| async move {
+            (
+                response.bytes_stream(),
+                permit,
+                identity,
+                store,
+                0u64,
+                capture,
+            ),
+            move |(mut chunks, permit, mut identity, store, mut bytes, mut capture)| async move {
                 let chunk = chunks.next().await;
                 match &chunk {
-                    Some(Ok(chunk)) => bytes = bytes.saturating_add(chunk.len() as u64),
-                    Some(Err(_)) => identity = None,
+                    Some(Ok(chunk)) => {
+                        bytes = bytes.saturating_add(chunk.len() as u64);
+                        if let Some(sink) = &capture
+                            && sink.send(Piece::Chunk(chunk.clone())).is_err()
+                        {
+                            capture = None;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        identity = None;
+                        capture = None;
+                    }
                     None => {}
                 }
                 // HTTP servers may stop polling at Content-Length without polling EOF.
@@ -389,6 +422,9 @@ impl App {
                     Some(length) => bytes == length,
                     None => chunk.is_none(),
                 };
+                if complete && let Some(sink) = capture.take() {
+                    let _ = sink.send(Piece::Done);
+                }
                 if complete
                     && expected_bytes.is_none_or(|expected| bytes == expected)
                     && let Some(identity) = identity.take()
@@ -396,7 +432,7 @@ impl App {
                 {
                     tracing::warn!(%error, "could not record download statistics");
                 }
-                chunk.map(|chunk| (chunk, (chunks, permit, identity, store, bytes)))
+                chunk.map(|chunk| (chunk, (chunks, permit, identity, store, bytes, capture)))
             },
         );
         builder
@@ -404,6 +440,14 @@ impl App {
             .map_err(|e| Error::internal(e.to_string()))
     }
 }
+
+/// A copy of a streamed archive body. A receiver that sees the channel close
+/// without `Done` got a partial or failed transfer and must discard it.
+pub(crate) enum Piece {
+    Chunk(axum::body::Bytes),
+    Done,
+}
+pub(crate) type Capture = tokio::sync::mpsc::UnboundedSender<Piece>;
 
 pub fn json_response(value: Value, content_type: &'static str) -> Response {
     (
@@ -440,6 +484,9 @@ async fn artifact(
         Ecosystem::Composer => registry::composer::artifact(&app, &package, &release).await?,
         Ecosystem::Homebrew => return Err(Error::bad("bottles are served from /homebrew/v2")),
         Ecosystem::Apt => return Err(Error::bad("APT archives are served from /apt")),
+        Ecosystem::Terraform => {
+            return Err(Error::bad("provider archives are served from /terraform"));
+        }
         Ecosystem::Rubygems => {
             return Err(Error::bad("gem archives are served from /rubygems/gems"));
         }

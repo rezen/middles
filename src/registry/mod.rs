@@ -5,6 +5,7 @@ pub mod npm;
 pub(crate) mod oci;
 pub mod pip;
 pub mod rubygems;
+pub mod terraform;
 
 use crate::error::{Error, Result};
 
@@ -17,19 +18,21 @@ pub enum Ecosystem {
     Rubygems,
     Homebrew,
     Apt,
+    Terraform,
 }
 
 impl Ecosystem {
     /// Must list every variant; the exhaustive matches below break the build
     /// when one is added, and this array is what tests iterate to keep
     /// user-facing surfaces (like the dashboard filter) complete.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Npm,
         Self::Pip,
         Self::Composer,
         Self::Rubygems,
         Self::Homebrew,
         Self::Apt,
+        Self::Terraform,
     ];
     pub fn parse(value: &str) -> Result<Self> {
         match value {
@@ -39,6 +42,7 @@ impl Ecosystem {
             "rubygems" => Ok(Self::Rubygems),
             "homebrew" => Ok(Self::Homebrew),
             "apt" => Ok(Self::Apt),
+            "terraform" => Ok(Self::Terraform),
             _ => Err(Error::bad("unknown ecosystem")),
         }
     }
@@ -50,6 +54,7 @@ impl Ecosystem {
             Self::Rubygems => "rubygems",
             Self::Homebrew => "homebrew",
             Self::Apt => "apt",
+            Self::Terraform => "terraform",
         }
     }
 }

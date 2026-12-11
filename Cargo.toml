@@ -2,7 +2,7 @@
 name = "middles"
 version = "0.2.2"
 edition = "2024"
-description = "A small policy-enforcing proxy for npm, PyPI, Composer, RubyGems, Homebrew bottles, and APT"
+description = "A small policy-enforcing proxy for npm, PyPI, Composer, RubyGems, Homebrew bottles, APT, and Terraform providers"
 license = "MIT"
 
 [dependencies]
@@ -32,6 +32,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 xz2 = "0.1.7"
 zip = { version = "5.1.0", default-features = false, features = ["deflate-flate2"] }
+rcgen = { version = "0.14.12", features = ["x509-parser"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-ring"] }
+x509-parser = "0.18"
+time = "0.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

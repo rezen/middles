@@ -499,6 +499,7 @@ impl Transport {
                 (method == Method::GET).then_some(identity),
                 method == Method::HEAD,
                 expected,
+                None,
             )
             .await?;
         result.headers_mut().insert(
